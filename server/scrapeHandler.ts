@@ -42,6 +42,7 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
 function parseLinkedInUrl(rawInput: string): {
   valid: boolean;
   normalizedUrl?: string;
+  wwwUrl?: string;
   canonicalDisplay?: string;
   slug?: string;
   profileType?: 'in' | 'company' | 'pub';
@@ -77,8 +78,8 @@ function parseLinkedInUrl(rawInput: string): {
     return { valid: false, error: 'Only http and https URLs are supported.' };
   }
 
-  const host = parsed.hostname.toLowerCase();
-  if (!/^(?:[a-z0-9-]+\.)?linkedin\.com$/.test(host)) {
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)?linkedin\.com$/.test(rawHost)) {
     return {
       valid: false,
       error: 'Only public linkedin.com profile links are supported.',
@@ -99,12 +100,16 @@ function parseLinkedInUrl(rawInput: string): {
     return { valid: false, error: 'Could not read the profile handle from that URL.' };
   }
 
-  const normalizedUrl = `https://www.linkedin.com/${profileType}/${encodeURIComponent(slug)}/`;
+  const preferredHost = rawHost === 'linkedin.com' ? 'www.linkedin.com' : rawHost;
+  const encodedSlug = encodeURIComponent(slug);
+  const normalizedUrl = `https://${preferredHost}/${profileType}/${encodedSlug}`;
+  const wwwUrl = `https://www.linkedin.com/${profileType}/${encodedSlug}`;
   const canonicalDisplay = `linkedin.com/${profileType}/${slug}`;
 
   return {
     valid: true,
     normalizedUrl,
+    wwwUrl,
     canonicalDisplay,
     slug,
     profileType,
@@ -160,6 +165,7 @@ class TtlLruCache<T> {
 
 interface CachedDirectScrape {
   html: string;
+  via: string;
   blocked: boolean;
   notFound: boolean;
   draft: ParsedProfileDraft | null;
@@ -207,99 +213,251 @@ async function fetchImageAsDataUrl(imageUrl: string): Promise<string | null> {
 }
 
 interface DirectFetchResult {
-  httpStatus: number | null;
+  via: string;
   blocked: boolean;
   notFound: boolean;
   html: string;
 }
 
-const SOCIAL_PREVIEW_AGENTS = [
-  'WhatsApp/2.23.20.0',
-  'Twitterbot/1.0',
-  'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)',
-  'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-];
+interface ProbeOutcome {
+  kind: 'ok' | 'not_found' | 'blocked';
+  html?: string;
+  via?: string;
+}
 
-async function fetchPublicLinkedInHtml(targetUrl: string): Promise<DirectFetchResult> {
-  let lastStatus: number | null = null;
+function validateFetchedLinkedInHtml(html: string, finalUrl?: string): 'ok' | 'not_found' | 'blocked' {
+  if (!html || html.length < 300) return 'blocked';
+  if (finalUrl && /\/authwall|\/login|\/uas\/login/i.test(finalUrl)) {
+    return 'blocked';
+  }
+  const $ = cheerio.load(html);
+  const title = $('title').text().trim();
+  const ogTitle = $('meta[property="og:title"]').attr('content')?.trim() || '';
+  const ogDesc = $('meta[property="og:description"]').attr('content')?.trim() || '';
+  if (/profile not found|page not found/i.test(title)) {
+    return 'not_found';
+  }
+  if (/sign up|sign in|join linkedin|security verification/i.test(title) && !ogDesc && !ogTitle) {
+    return 'blocked';
+  }
+  if (!ogTitle && !ogDesc && !html.includes('application/ld+json')) {
+    return 'blocked';
+  }
+  return 'ok';
+}
+
+async function fetchDirectWithUa(targetUrl: string, userAgent: string): Promise<ProbeOutcome> {
+  let currentUrl = targetUrl;
   let sawBlocked = false;
 
-  for (const userAgent of SOCIAL_PREVIEW_AGENTS) {
-    let currentUrl = targetUrl;
+  for (let hop = 0; hop < 3; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Cache-Control': 'no-cache',
+        },
+      });
 
-    for (let hop = 0; hop < 3; hop++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const resp = await fetch(currentUrl, {
-          signal: controller.signal,
-          redirect: 'manual',
-          headers: {
-            'User-Agent': userAgent,
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Cache-Control': 'no-cache',
-          },
-        });
-        lastStatus = resp.status;
-
-        if (resp.status >= 300 && resp.status < 400) {
-          const loc = resp.headers.get('location');
-          if (!loc) break;
-          const nextUrl = new URL(loc, currentUrl);
-          if (
-            (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') ||
-            !/^(?:[a-z0-9-]+\.)?linkedin\.com$/i.test(nextUrl.hostname)
-          ) {
-            break;
-          }
-          if (/\/authwall|\/login|\/uas\/login/i.test(nextUrl.pathname)) {
-            sawBlocked = true;
-            break;
-          }
-          currentUrl = nextUrl.toString();
-          continue;
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) break;
+        const nextUrl = new URL(loc, currentUrl);
+        if (
+          (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') ||
+          !/^(?:[a-z0-9-]+\.)?linkedin\.com$/i.test(nextUrl.hostname)
+        ) {
+          break;
         }
-
-        if (resp.status === 404) {
-          return { httpStatus: 404, blocked: false, notFound: true, html: '' };
-        }
-
-        if (resp.status === 999 || resp.status === 403 || resp.status === 429) {
+        if (/\/authwall|\/login|\/uas\/login/i.test(nextUrl.pathname)) {
           sawBlocked = true;
           break;
         }
-
-        if (resp.ok) {
-          const html = await resp.text();
-          const $ = cheerio.load(html);
-          const title = $('title').text().trim();
-          const ogTitle = $('meta[property="og:title"]').attr('content')?.trim() || '';
-          const ogDesc = $('meta[property="og:description"]').attr('content')?.trim() || '';
-          if (/profile not found|page not found/i.test(title)) {
-            return { httpStatus: 404, blocked: false, notFound: true, html: '' };
-          }
-          if (/sign in|join linkedin|security verification/i.test(title) && !ogDesc && !ogTitle) {
-            sawBlocked = true;
-            break;
-          }
-          return { httpStatus: resp.status, blocked: false, notFound: false, html };
-        }
-        break;
-      } catch {
-        break;
-      } finally {
-        clearTimeout(timer);
+        currentUrl = nextUrl.toString();
+        continue;
       }
+
+      if (resp.status === 404) {
+        return { kind: 'not_found' };
+      }
+
+      if (resp.status === 999 || resp.status === 403 || resp.status === 429) {
+        sawBlocked = true;
+        break;
+      }
+
+      if (resp.ok) {
+        const html = await resp.text();
+        const verdict = validateFetchedLinkedInHtml(html, currentUrl);
+        if (verdict === 'ok') {
+          return { kind: 'ok', html, via: 'direct-public-html' };
+        }
+        return { kind: verdict };
+      }
+      break;
+    } catch {
+      break;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  return {
-    httpStatus: lastStatus,
-    blocked: sawBlocked || lastStatus === 999 || lastStatus === 403,
-    notFound: lastStatus === 404,
-    html: '',
-  };
+  return { kind: sawBlocked ? 'blocked' : 'blocked' };
+}
+
+async function fetchViaJinaRelay(targetUrl: string, userAgent: string): Promise<ProbeOutcome> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7500);
+  try {
+    const resp = await fetch(`https://r.jina.ai/${targetUrl}`, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'X-Return-Format': 'html',
+        'X-User-Agent': userAgent,
+        'X-Timeout': '6',
+      },
+    });
+    if (!resp.ok) return { kind: 'blocked' };
+    const payload = (await resp.json()) as {
+      data?: { html?: string; finalUrl?: string; httpStatus?: number };
+    };
+    const html = payload?.data?.html || '';
+    const finalUrl = payload?.data?.finalUrl || '';
+    const httpStatus = payload?.data?.httpStatus;
+    if (httpStatus === 404) return { kind: 'not_found' };
+    const verdict = validateFetchedLinkedInHtml(html, finalUrl);
+    if (verdict === 'ok') {
+      return { kind: 'ok', html, via: 'public-web-relay' };
+    }
+    return { kind: verdict };
+  } catch {
+    return { kind: 'blocked' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchViaWaybackSnapshot(targetUrl: string): Promise<ProbeOutcome> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3200);
+  try {
+    const availResp = await fetch(
+      `https://archive.org/wayback/available?url=${encodeURIComponent(targetUrl)}`,
+      { signal: controller.signal },
+    );
+    if (!availResp.ok) return { kind: 'blocked' };
+    const avail = (await availResp.json()) as {
+      archived_snapshots?: {
+        closest?: { available?: boolean; status?: string; timestamp?: string; url?: string };
+      };
+    };
+    const closest = avail?.archived_snapshots?.closest;
+    if (!closest?.available || closest.status !== '200' || !closest.timestamp || !closest.url) {
+      return { kind: 'blocked' };
+    }
+    const rawArchiveUrl = `https://web.archive.org/web/${closest.timestamp}id_/${targetUrl}`;
+    const snapResp = await fetch(rawArchiveUrl, { signal: controller.signal });
+    if (!snapResp.ok) return { kind: 'blocked' };
+    const html = await snapResp.text();
+    const verdict = validateFetchedLinkedInHtml(html);
+    if (verdict === 'ok') {
+      return { kind: 'ok', html, via: 'web-archive-snapshot' };
+    }
+    return { kind: verdict };
+  } catch {
+    return { kind: 'blocked' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function raceForFirstSuccess(tasks: Array<Promise<ProbeOutcome>>): Promise<ProbeOutcome | null> {
+  if (tasks.length === 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let remaining = tasks.length;
+    let settled = false;
+    let sawNotFound = false;
+
+    for (const task of tasks) {
+      task
+        .then((res) => {
+          if (settled) return;
+          if (res.kind === 'ok' && res.html) {
+            settled = true;
+            resolve(res);
+            return;
+          }
+          if (res.kind === 'not_found') {
+            sawNotFound = true;
+          }
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            resolve(sawNotFound ? { kind: 'not_found' } : null);
+          }
+        })
+        .catch(() => {
+          remaining -= 1;
+          if (!settled && remaining === 0) {
+            settled = true;
+            resolve(sawNotFound ? { kind: 'not_found' } : null);
+          }
+        });
+    }
+  });
+}
+
+async function fetchPublicLinkedInHtml(normalizedUrl: string, wwwUrl: string): Promise<DirectFetchResult> {
+  // Phase 1: Fast direct social-preview attempt (~300ms when unblocked)
+  const fastDirect = await fetchDirectWithUa(normalizedUrl, 'WhatsApp/2.23.20.0');
+  if (fastDirect.kind === 'ok' && fastDirect.html) {
+    return { via: fastDirect.via || 'direct-public-html', blocked: false, notFound: false, html: fastDirect.html };
+  }
+  if (fastDirect.kind === 'not_found') {
+    return { via: '', blocked: false, notFound: true, html: '' };
+  }
+
+  // Phase 2: Parallel alternative relays + social preview agents (handles Cloudflare IP 999 blocks)
+  const parallelOutcome = await raceForFirstSuccess([
+    fetchViaJinaRelay(wwwUrl, 'WhatsApp/2.23.20.0'),
+    fetchViaJinaRelay(wwwUrl, 'Discordbot/2.0'),
+    fetchDirectWithUa(wwwUrl, 'Discordbot/2.0'),
+    fetchDirectWithUa(wwwUrl, 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)'),
+    fetchDirectWithUa(wwwUrl, 'Twitterbot/1.0'),
+  ]);
+
+  if (parallelOutcome?.kind === 'ok' && parallelOutcome.html) {
+    return {
+      via: parallelOutcome.via || 'public-web-relay',
+      blocked: false,
+      notFound: false,
+      html: parallelOutcome.html,
+    };
+  }
+
+  // Phase 3: Last-resort archived snapshot before falling back to local PDF/CSV
+  const archiveOutcome = await fetchViaWaybackSnapshot(wwwUrl);
+  if (archiveOutcome.kind === 'ok' && archiveOutcome.html) {
+    return {
+      via: archiveOutcome.via || 'web-archive-snapshot',
+      blocked: false,
+      notFound: false,
+      html: archiveOutcome.html,
+    };
+  }
+
+  if (parallelOutcome?.kind === 'not_found') {
+    return { via: '', blocked: false, notFound: true, html: '' };
+  }
+
+  return { via: '', blocked: true, notFound: false, html: '' };
 }
 
 function createEmptyDraft(): ParsedProfileDraft {
@@ -410,8 +568,15 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
 
     let directFetchBlocked = false;
     let directFetchNotFound = false;
-    if (parsedUrl?.valid && parsedUrl.normalizedUrl && parsedUrl.canonicalDisplay && parsedUrl.slug) {
+    if (
+      parsedUrl?.valid &&
+      parsedUrl.normalizedUrl &&
+      parsedUrl.wwwUrl &&
+      parsedUrl.canonicalDisplay &&
+      parsedUrl.slug
+    ) {
       const targetUrl = parsedUrl.normalizedUrl;
+      const wwwUrl = parsedUrl.wwwUrl;
       let directScrape = PROFILE_CACHE.get(targetUrl);
       if (directScrape) {
         fromCache = true;
@@ -419,10 +584,11 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
         let pending = IN_FLIGHT_PROFILES.get(targetUrl);
         if (!pending) {
           pending = (async (): Promise<CachedDirectScrape> => {
-            const direct = await fetchPublicLinkedInHtml(targetUrl);
+            const direct = await fetchPublicLinkedInHtml(targetUrl, wwwUrl);
             if (!direct.html) {
               return {
                 html: '',
+                via: '',
                 blocked: direct.blocked,
                 notFound: direct.notFound,
                 draft: null,
@@ -437,6 +603,7 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
             ]);
             const result: CachedDirectScrape = {
               html: direct.html,
+              via: direct.via || 'direct-public-html',
               blocked: direct.blocked,
               notFound: direct.notFound,
               draft: htmlDraft,
@@ -466,7 +633,7 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
           htmlDraft.posts.length > 0
         ) {
           draft = draft ? mergeDrafts(htmlDraft, draft) : htmlDraft;
-          methodsUsed.push(fromCache ? 'cached-profile' : 'direct-public-html');
+          methodsUsed.push(fromCache ? 'cached-profile' : directScrape.via || 'direct-public-html');
         }
         photoDataUrl = directScrape.photoDataUrl;
         collageDataUrls = directScrape.collageDataUrls;
@@ -501,8 +668,8 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
           scrapeMethod: methodsUsed.join(' + '),
           photoDataUrl,
           collageDataUrls,
-          sources: parsedUrl?.normalizedUrl
-            ? [{ title: parsedUrl.canonicalDisplay || 'LinkedIn Profile', uri: parsedUrl.normalizedUrl }]
+          sources: parsedUrl?.wwwUrl
+            ? [{ title: parsedUrl.canonicalDisplay || 'LinkedIn Profile', uri: parsedUrl.wwwUrl }]
             : [],
           wrapped,
         },
@@ -524,7 +691,7 @@ export async function handleScrapeLinkedIn(body: ScrapeRequestBody): Promise<Scr
       status: 422,
       body: {
         error: directFetchBlocked
-          ? 'LinkedIn limited direct public preview for this profile. Upload your LinkedIn PDF (More → Save to PDF) or paste your profile text below.'
+          ? 'This LinkedIn profile requires sign-in (public visibility is restricted). Upload your LinkedIn PDF (More → Save to PDF), Shares.csv, or paste your profile text below.'
           : 'No public profile HTML was returned for that link. Upload your LinkedIn PDF (More → Save to PDF) or paste your profile text below.',
         requiresFreeInput: true,
       },
